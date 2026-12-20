@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call: # release.yml runs the same checks before it publishes
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.12.22"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --locked --all-extras
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked --all-extras
+      - run: uv run pytest # the live tests are excluded by default
+
+  lowest:
+    name: lowest dependency versions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv pip compile pyproject.toml --extra async --resolution lowest-direct --python-version 3.11 -o "$RUNNER_TEMP/lowest.txt"
+      - run: uv venv --python 3.11 "$RUNNER_TEMP/lowest"
+      - run: uv pip install --python "$RUNNER_TEMP/lowest" -r "$RUNNER_TEMP/lowest.txt" pytest
+      - run: uv pip install --python "$RUNNER_TEMP/lowest" --no-deps .
+      - run: grep -E '^(requests|urllib3|aiohttp)==' "$RUNNER_TEMP/lowest.txt"
+      - run: '"$RUNNER_TEMP/lowest/bin/python" -m pytest -p no:cacheprovider'
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv build --out-dir dist
+      - run: uv run --no-project --python 3.13 python scripts/check_dist.py dist
+      - name: Install the wheel without and with the async extra in clean environments
+        run: |
+          wheel=$(ls dist/*.whl)
+          uv venv --python 3.13 "$RUNNER_TEMP/plain"
+          uv pip install --python "$RUNNER_TEMP/plain" "$wheel"
+          "$RUNNER_TEMP/plain/bin/python" -I scripts/check_install.py plain
+          uv venv --python 3.13 "$RUNNER_TEMP/full"
+          uv pip install --python "$RUNNER_TEMP/full" "$wheel[async]"
+          "$RUNNER_TEMP/full/bin/python" -I scripts/check_install.py async
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+      - run: uv sync --locked --all-extras
+      - run: uv run pytest
+
+  macos:
+    # macOS minutes cost about ten times as much: only on pushes (main and release tags), not on pull requests.
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.14"
+      - run: uv sync --locked --all-extras
+      - run: uv run pytest
