@@ -8,7 +8,7 @@ import sys
 import time
 
 import pytest
-from conftest import TEST_KEY, me_json
+from conftest import TEST_KEY, item_json, me_json
 from fake_api import FakeAPI
 
 from mailfetch import AsyncMailFetch, MailFetchError
@@ -122,3 +122,32 @@ def test_cancelling_inside_async_for_closes_the_stream(server: FakeAPI) -> None:
 
     assert asyncio.run(main()) < 0.5
     assert server.disconnected.wait(1), "the server still has an open stream"
+
+
+@pytest.mark.parametrize("where", ["before the first line", "while the list is read"])
+def test_cancelling_a_reconnect_does_not_lose_messages(server: FakeAPI, where: str) -> None:
+    """After asyncio.wait_for(anext(events)) was cancelled, the next anext() goes on correctly."""
+    hold, first_line = ("hold", 5), ("send", b"retry: 3000\n\n")
+    server.answer(stream=[first_line, ("cut",)])
+    if where == "before the first line":
+        server.answer(stream=[("pause", 2), first_line, hold])  # half open: must not be used later
+        server.answer(stream=[first_line, hold])
+    else:
+        server.answer(stream=[first_line, hold])
+        server.answer(json={"messages": [], "next_cursor": None}, delay=2)
+    server.answer(json={"messages": [item_json(id="m_gap")], "next_cursor": None})
+
+    async def no_sleep(_seconds: float) -> None:
+        pass
+
+    async def main() -> str:
+        async with AsyncMailFetch(TEST_KEY, base_url=server.url) as mf:
+            mf._sleep = no_sleep
+            async with mf.stream(to="signup-x7k2m9qa.kd34@pluh.app", timeout=3) as events:
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(anext(events), 0.3)
+                return (await anext(events)).id
+
+    assert asyncio.run(main()) == "m_gap"
+    streams = [r.path for r in server.requests].count("/v1/stream")
+    assert streams == (3 if where == "before the first line" else 2)

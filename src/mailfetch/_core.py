@@ -15,7 +15,7 @@ import re
 import secrets
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -535,9 +535,13 @@ def webhook_event_from_json(data: dict[str, Any]) -> WebhookEvent:
 
 def parse_body(body: bytes, build: Callable[[Any], T]) -> T:
     """Decode a successful JSON body with ``build``; anything unexpected becomes a MailFetchError."""
+    return parse_with(lambda raw: build(json.loads(raw)), body)
+
+
+def parse_with(build: Callable[[Any], T], data: Any) -> T:
     try:
-        return build(json.loads(body))
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        return build(data)
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as exc:
         raise MailFetchError(f"Unexpected response from the API ({type(exc).__name__}: {exc})"[:300]) from None
 
 
@@ -709,6 +713,7 @@ STREAM_OPEN_TIMEOUT = 10.0  # after the 200, the first line ("retry:") must arri
 STREAM_RECONNECT_FOR = 60.0  # reconnecting without success for this long ends the stream
 STREAM_DEFAULT_RETRY = 3.0  # seconds before a reconnect, until the server sends "retry:"
 STREAM_RATE_LIMIT_DELAYS = (1.0, 2.0, 4.0)  # 429 on a reconnect: the old slot may still be taken
+STREAM_GAP_MARGIN = 0.05  # a list request that fails with less time left than this was ended by our own limit
 STREAM_SEEN_LIMIT = 1000  # ids remembered to drop duplicates; the oldest is forgotten first
 STREAM_CHUNK = 65536
 STREAM_DEFAULT_TIMEOUT = 60.0
@@ -800,7 +805,27 @@ def stream_message(event: SSEEvent) -> Message | None:
     """The message of a ``message.received`` event; other event types are ignored (None)."""
     if event.event != "message.received":
         return None
-    return parse_body(event.data.encode(), message_from_json)
+    return parse_body(event.data.encode(), stream_message_from_json)
+
+
+def stream_message_from_json(data: dict[str, Any]) -> Message:
+    """Like message_from_json; the stream also needs an id that it can remember and compare."""
+    message = message_from_json(data)
+    if not isinstance(message.id, str):
+        raise TypeError("id is not a string")
+    return message
+
+
+def gap_page_from_json(data: dict[str, Any]) -> tuple[list[Any], str | None]:
+    """One page of the list with its items not parsed yet: one unreadable item must not take the others with it."""
+    items, cursor = data["messages"], data["next_cursor"]
+    if not isinstance(items, list) or not (cursor is None or isinstance(cursor, str)):
+        raise TypeError("not a page of messages")
+    return items, cursor
+
+
+def no_answer_in_time(request: Request) -> str:
+    return f"{request.method} {request.path}: no complete answer in the time left"
 
 
 def in_received_order(messages: list[Message]) -> list[Message]:
@@ -834,6 +859,16 @@ class StreamState:
     rate_limited: int = 0
     #: Set when a reconnect starts before any message was handled; cleared only by a finished gap fill.
     gap_pending: bool = False
+    #: The first unreadable message since the last report; next() raises it once, after the messages that came with it.
+    unread_error: MailFetchError | None = None
+    #: This next() has already tried to reconnect; reset by the clients at the start of each next().
+    tried: bool = True
+    #: The next page of the list; the pages before it are in _gap_found (accepted only when the list is complete).
+    gap_cursor: str | None = None
+    #: Calls of next() in a row that ran out of time while the list was due, without one more page.
+    gap_late: int = 0
+    _gap_found: list[Message] = field(default_factory=list)
+    _gap_unreadable: int = 0  # pages in a row that were not a list of messages
     _seen: set[str] = field(default_factory=set)
     _seen_order: deque[str] = field(default_factory=deque)
 
@@ -851,15 +886,107 @@ class StreamState:
 
     def begin_reconnect(self) -> None:
         """A reconnect starts. Before any message was handled, the list must be read once connected again
-        (only with a server Date). The flag stays until ``gap_filled()``, also if live events arrive first."""
+        (only with a server Date). The flag stays until the list was read, also if live events arrive first."""
+        self.tried = True
         if self.last_id is None and self.since is not None:
             self.gap_pending = True
+        # Emails that arrived between the connections are not in the pages read before: start from the first one.
+        self.gap_cursor, self._gap_found = None, []
 
     def needs_gap_fill(self) -> bool:
         return self.gap_pending
 
     def gap_filled(self) -> None:
         self.gap_pending = False
+        self.gap_cursor, self._gap_found = None, []
+        self.gap_late = self._gap_unreadable = 0
+
+    def gap_page(self, body: bytes) -> bool:
+        """Take in one page of the list; True when it was the last one.
+
+        A page that is not a list of messages is raised, and read again by the next next(). The second time in a
+        row the rest of the list is given up, or it would block the live messages for good.
+        """
+        try:
+            items, self.gap_cursor = parse_body(body, gap_page_from_json)
+        except MailFetchError as exc:
+            self._gap_unreadable += 1
+            if self._gap_unreadable < 2:
+                raise
+            self._keep_error(exc, None)
+            return True
+        self.gap_late = self._gap_unreadable = 0
+        for item in items:
+            try:
+                self._gap_found.append(parse_with(stream_message_from_json, item))
+            except MailFetchError as exc:
+                self._keep_error(exc, item.get("id") if isinstance(item, dict) else None)
+        return self.gap_cursor is None
+
+    def gap_messages(self, waiting: Iterable[Message]) -> list[Message]:
+        """The list is complete: its unseen messages and the live ones ``waiting``, oldest first."""
+        found = [message for message in self._gap_found if self.accept(message)]
+        self.gap_filled()
+        return in_received_order([*waiting, *found])
+
+    def gap_delay(self, request: Request, attempt: int, error: MailFetchError, left: float | None) -> float | None:
+        """Seconds before the list request is sent again, at most ``left`` (then the time is over); None: raise."""
+        if left is not None and left < STREAM_GAP_MARGIN and isinstance(error, MailFetchConnectionError):
+            return max(0.0, left)  # our own limit ended the attempt: this says nothing about the connection
+        delay = retry_delay(request, attempt, error)
+        return delay if delay is None or left is None else max(0.0, min(delay, left))
+
+    def holds_messages(self) -> bool:
+        """The live messages wait for the list, to be returned in order; but not for good: after two next() in a
+        row that ran out of time without a new page they are returned first, and the list is still read later."""
+        return self.gap_pending and self.gap_late < 2
+
+    def out_of_time(self) -> None:
+        """A next() ended with WaitTimeout."""
+        if self.gap_pending:
+            self.gap_late += 1
+
+    def handle(self, event: SSEEvent) -> Message | None:
+        """The message of a live event, or None: another event type, a duplicate, or unreadable (kept as the
+        error to report)."""
+        try:
+            message = stream_message(event)
+        except MailFetchError as exc:
+            self._keep_error(exc, event.id)
+            self._move_last_id(event.id)  # or the server sends it again after every reconnect
+            return None
+        return message if message is not None and self.accept(message, event.id) else None
+
+    def take_error(self) -> MailFetchError | None:
+        """The error to raise now, once; not while a gap fill is due: its messages come first."""
+        if self.gap_pending:
+            return None
+        error, self.unread_error = self.unread_error, None
+        return error
+
+    def _keep_error(self, error: MailFetchError, message_id: Any) -> None:
+        """Remember an unreadable message, unless it was reported or returned before. Its key differs from the id:
+        a readable copy of it is still returned."""
+        known = isinstance(message_id, str) and message_id != ""
+        if known and (message_id in self._seen or not self._remember(f"unreadable {message_id}")):
+            return
+        if self.unread_error is None:
+            self.unread_error = error
+
+    def _remember(self, key: str) -> bool:
+        """False if ``key`` is one of the last STREAM_SEEN_LIMIT."""
+        if key in self._seen:
+            return False
+        self._seen.add(key)
+        self._seen_order.append(key)
+        if len(self._seen_order) > STREAM_SEEN_LIMIT:
+            self._seen.discard(self._seen_order.popleft())
+        return True
+
+    def _move_last_id(self, event_id: str | None) -> None:
+        """Only an id that can be sent in a header: a damaged one would break every reconnect."""
+        if event_id and event_id.isascii() and event_id.isprintable():
+            self.last_id = event_id
 
     def gap_request(self, cursor: str | None) -> Request:
         return list_messages_request(
@@ -875,28 +1002,26 @@ class StreamState:
 
     def accept(self, message: Message, event_id: str | None = None) -> bool:
         """True for a message not seen before; it becomes the last handled one."""
-        if message.id in self._seen:
+        if not self._remember(message.id):
             return False
-        self._seen.add(message.id)
-        self._seen_order.append(message.id)
-        if len(self._seen_order) > STREAM_SEEN_LIMIT:
-            self._seen.discard(self._seen_order.popleft())
-        self.last_id = event_id or message.id
+        self._move_last_id(event_id or message.id)
         return True
 
     def reconnect_delay(self, error: MailFetchError, now: float) -> float | None:
         """Seconds before the next reconnect after ``error``, or None: the stream ends (see ``gave_up``)."""
         if isinstance(error, RateLimitError):
-            if self.rate_limited >= len(STREAM_RATE_LIMIT_DELAYS):
-                return None
-            self.rate_limited += 1
+            # Only a failed attempt counts, not a next() that ran out of time before it could try.
+            if self.tried or self.rate_limited == 0:
+                if self.rate_limited >= len(STREAM_RATE_LIMIT_DELAYS):
+                    return None
+                self.rate_limited += 1
             return STREAM_RATE_LIMIT_DELAYS[self.rate_limited - 1]
         if isinstance(error, APIError) and (error.status in STREAM_FATAL_STATUSES or not error.retryable):
             return None
         if self.outage_started is None:
             self.outage_started = now
-        if now - self.outage_started >= STREAM_RECONNECT_FOR:
-            return None
+        if self.tried and now - self.outage_started >= STREAM_RECONNECT_FOR:
+            return None  # only after a failed attempt in this next(): the caller may have paused for minutes
         return self.retry
 
     def gave_up(self, error: MailFetchError) -> MailFetchError:

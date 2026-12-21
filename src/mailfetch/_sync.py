@@ -21,7 +21,7 @@ import requests
 import urllib3
 
 from . import _core
-from .errors import APIError, MailFetchConnectionError, MailFetchError
+from .errors import APIError, MailFetchConnectionError, MailFetchError, WaitTimeout
 from .models import Address, Delivery, Me, Message, Webhook, WebhookCreated
 
 T = TypeVar("T")
@@ -92,7 +92,7 @@ class MailFetch:
     # ------------------------------------------------------------ sending
 
     def _request(
-        self, request: _core.Request, read_timeout: float, stream: bool
+        self, request: _core.Request, read_timeout: float, stream: bool, limit: float | None = None
     ) -> tuple[requests.Response | None, MailFetchConnectionError | None, tuple[str, ...]]:
         """Start one HTTP attempt: the response, or our connection error; and the secrets to mask later."""
         self._check_open()
@@ -102,6 +102,8 @@ class MailFetch:
         # Explicit keys: requests then adds nothing from the environment (None means: no proxy).
         proxies = {"http": None, "https": None, "all": None, scheme: proxy}
         secrets = (self._api_key, *_core.proxy_secrets(proxy))
+        # total: the time to connect counts too, or connecting and then waiting could take twice the limit
+        timeout = urllib3.Timeout(connect=_core.CONNECT_TIMEOUT, read=read_timeout, total=limit)
         try:
             response = self._session.request(
                 request.method,
@@ -110,7 +112,7 @@ class MailFetch:
                 headers=_core.request_headers(request),
                 auth=self._auth,
                 proxies=proxies,
-                timeout=(_core.CONNECT_TIMEOUT, read_timeout),
+                timeout=timeout,
                 allow_redirects=False,
                 stream=stream,
             )
@@ -118,14 +120,17 @@ class MailFetch:
             return None, _core.connection_error(request, exc, secrets), secrets
         return response, None, secrets
 
-    def _send(self, request: _core.Request, read_timeout: float) -> _core.Response:
-        """One HTTP attempt. Never raises an exception of requests."""
-        response, failure, secrets = self._request(request, read_timeout, stream=False)
+    def _send(self, request: _core.Request, read_timeout: float, limit: float | None = None) -> _core.Response:
+        """One HTTP attempt, ended after ``limit`` seconds if given. Never raises an exception of requests."""
+        end = None if limit is None else time.monotonic() + limit
+        response, failure, secrets = self._request(request, read_timeout, stream=limit is not None, limit=limit)
         if response is not None:
             try:
-                return _response(response, response.content)
+                return _response(response, response.content if end is None else _read_until(response, request, end))
             except (requests.RequestException, urllib3.exceptions.HTTPError, OSError) as exc:
                 failure = _core.connection_error(request, exc, secrets)
+            except MailFetchConnectionError as exc:
+                failure = exc
         assert failure is not None
         raise failure  # outside the except block: no exception of requests in __context__
 
@@ -222,6 +227,9 @@ class MailFetch:
         ``timeout``: the longest wait for the next message, counted from each ``next()`` (None: no limit);
         then WaitTimeout, and the stream can still be used. While reconnecting it can be exceeded by the time of
         one connection attempt. Messages have no text, html or headers.
+
+        A message that cannot be read raises MailFetchError once, after the messages that came with it (of several, only
+        the first is reported); the stream can still be used.
         """
         self._check_open()
         return Stream(self, to, tag, timeout)
@@ -394,21 +402,48 @@ class _Webhooks:
 _DATA, _END, _FAILED = "data", "end", "failed"
 
 
-def _shutdown(response: requests.Response) -> None:
-    """Shut the connection down through a duplicate of its socket: this wakes the reading thread and works also
-    when http.client already detached the socket from its connection (a response without chunks).
+def _duplicate(response: requests.Response) -> socket.socket | None:
+    """A duplicate of the socket of a response, or None if it is already closed. It works also when http.client
+    already detached the socket from its connection (a response without chunks).
     socket.dup() works for sockets on every platform (os.dup does not on Windows)."""
     try:
-        duplicate_fileno = socket.dup(response.raw.fileno())
+        fileno = socket.dup(response.raw.fileno())
     except (OSError, ValueError, AttributeError):
-        return  # already closed
+        return None
     try:
-        duplicate = socket.socket(fileno=duplicate_fileno)
+        return socket.socket(fileno=fileno)
     except OSError:
-        socket.close(duplicate_fileno)  # never leave the duplicate open
-        return
-    with duplicate, contextlib.suppress(OSError):
-        duplicate.shutdown(socket.SHUT_RDWR)
+        socket.close(fileno)  # never leave the duplicate open
+        return None
+
+
+def _shutdown(duplicate: socket.socket | None) -> None:
+    """Shut the connection down through a duplicate of its socket: this wakes a thread that reads from it."""
+    if duplicate is not None:
+        with contextlib.suppress(OSError):
+            duplicate.shutdown(socket.SHUT_RDWR)
+
+
+def _read_until(response: requests.Response, request: _core.Request, end: float) -> bytes:
+    """The whole body, or MailFetchConnectionError at ``end``. A read timeout is not enough: it starts again with
+    every byte. So a timer shuts the socket down, through a duplicate made before the body was read: at the end of
+    the body the connection goes back to the pool, and its descriptor may belong to something else."""
+    duplicate = _duplicate(response)
+    timer = threading.Timer(max(0.0, end - time.monotonic()), _shutdown, (duplicate,))
+    timer.daemon = True
+    try:
+        timer.start()
+        body = response.content
+    finally:
+        timer.cancel()
+        if timer.ident is not None:  # started
+            timer.join()  # it only calls shutdown(): never blocks
+        if duplicate is not None:
+            duplicate.close()
+        response.close()
+    if time.monotonic() >= end:  # a body without a length ends "normally" after the shutdown: it may be cut off
+        raise MailFetchConnectionError(_core.no_answer_in_time(request))
+    return body
 
 
 def _pump(response: requests.Response, chunks: queue.SimpleQueue[tuple[str, Any]]) -> None:
@@ -475,14 +510,25 @@ class Stream:
     def __next__(self) -> Message:
         self._check_usable()
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        self._state.tried = False
         # Messages wait while a gap fill is due: they are returned in order once the list was read.
-        while not self._pending or self._state.needs_gap_fill():
-            if self._response is None:
-                self._reconnect(deadline)
-            elif self._state.needs_gap_fill():
-                self._fill_gap_or_cut()
-            else:
-                self._read(deadline)
+        while not self._pending or self._state.holds_messages():
+            if (error := self._state.take_error()) is not None:
+                raise error  # an unreadable message, reported once; the stream goes on
+            try:
+                if self._response is None:
+                    self._reconnect(deadline)
+                elif self._state.needs_gap_fill():
+                    self._fill_gap_or_cut(deadline)
+                else:
+                    self._read(deadline)
+            except WaitTimeout:
+                self._state.out_of_time()
+                if self._state.needs_gap_fill() and not self._state.holds_messages():
+                    self._read_arrived()  # nothing was read from the stream while the list was due
+                    if self._pending:
+                        break
+                raise
         return self._pending.popleft()
 
     # ------------------------------------------------------------ inside
@@ -504,12 +550,15 @@ class Stream:
         chunks: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
         threading.Thread(target=_pump, args=(response, chunks), name="mailfetch-stream", daemon=True).start()
         self._response, self._chunks, self._parser = response, chunks, _core.SSEParser()
-        end = time.monotonic() + _core.STREAM_OPEN_TIMEOUT
-        while not self._parser.has_line:
-            left = end - time.monotonic()
-            if left <= 0 or not self._take(left):
-                self._disconnect()
-                raise MailFetchConnectionError(_core.STREAM_NO_FIRST_FRAME)
+        try:
+            end = time.monotonic() + _core.STREAM_OPEN_TIMEOUT
+            while not self._parser.has_line:
+                left = end - time.monotonic()
+                if left <= 0 or not self._take(left):
+                    raise MailFetchConnectionError(_core.STREAM_NO_FIRST_FRAME)
+        except BaseException:  # also a cancelled task or Ctrl-C: never go on with a connection that is half open
+            self._disconnect()
+            raise
         self._state.on_open(response.headers.get("Date"))
 
     def _take(self, timeout: float | None) -> bool:
@@ -521,8 +570,8 @@ class Stream:
             return False
         if kind == _DATA:
             for event in self._parser.feed(value):
-                message = _core.stream_message(event)
-                if message is not None and self._state.accept(message, event.id):
+                message = self._state.handle(event)
+                if message is not None:
                     self._pending.append(message)
             if self._parser.retry is not None:
                 self._state.retry = self._parser.retry
@@ -539,6 +588,14 @@ class Stream:
                 raise self._state.timeout_error(self._timeout or 0, None)
         except MailFetchConnectionError as exc:
             self._cut = exc  # reconnect at the next turn of the loop
+
+    def _read_arrived(self) -> None:
+        """Take in what the open connection has already received, without waiting."""
+        try:
+            while self._response is not None and self._take(0):
+                pass
+        except MailFetchConnectionError as exc:
+            self._cut = exc  # reconnect with the next call
 
     def _reconnect(self, deadline: float | None) -> None:
         assert self._cut is not None
@@ -558,36 +615,56 @@ class Stream:
         except (APIError, MailFetchConnectionError) as exc:
             self._disconnect()
             self._cut = exc
-            return
-        if self._state.needs_gap_fill():
-            self._fill_gap_or_cut()
 
-    def _fill_gap_or_cut(self) -> None:
+    def _fill_gap_or_cut(self, deadline: float | None) -> None:
         try:
-            self._fill_gap()
+            self._fill_gap(deadline)
         except (APIError, MailFetchConnectionError) as exc:  # read the list again after the next reconnect
+            self._read_arrived()  # or live messages that are already here would be lost with the connection
             self._disconnect()
             self._cut = exc
 
-    def _fill_gap(self) -> None:
-        """Connected again before any event: the messages since the first connection, oldest first."""
-        first = self._state.gap_request(None)
-        found = list(
-            self._client._paginate(
-                first, lambda _, cursor: self._state.gap_request(cursor), None, _core.message_page_from_json
-            )
-        )
-        for message in found:
-            if self._state.accept(message):
-                self._pending.append(message)
-        self._pending = deque(_core.in_received_order(list(self._pending)))
-        self._state.gap_filled()
+    def _fill_gap(self, deadline: float | None) -> None:
+        """Connected again before any event: the messages since the first connection, page by page.
+
+        Every attempt and every pause ends with the deadline. Then WaitTimeout: the connection, the waiting messages
+        and the pages read so far stay, and the next call goes on.
+        """
+        attempt = 0
+        error: MailFetchError | None = None
+        while True:
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                raise self._state.timeout_error(self._timeout or 0, error) from error
+            request = self._state.gap_request(self._state.gap_cursor)
+            attempt += 1
+            try:
+                response = self._client._send(request, _core.READ_TIMEOUT, left)
+                error = _core.error_from_response(response)
+            except MailFetchConnectionError as exc:
+                error = exc
+            if error is None:
+                if self._state.gap_page(response.body):
+                    break
+                attempt = 0
+                continue
+            left = None if deadline is None else deadline - time.monotonic()
+            delay = self._state.gap_delay(request, attempt, error, left)
+            if delay is None:
+                raise error
+            self._client._sleep(delay)
+            if left is not None and delay >= left:
+                raise self._state.timeout_error(self._timeout or 0, error) from error
+        self._pending = deque(self._state.gap_messages(self._pending))
 
     def _disconnect(self) -> None:
         """Close the socket for real (shutdown wakes the reading thread), so the server sees it at once."""
         response, self._response, self._chunks = self._response, None, None
         if response is None:
             return
-        _shutdown(response)
+        duplicate = _duplicate(response)
+        _shutdown(duplicate)
+        if duplicate is not None:
+            duplicate.close()
         with contextlib.suppress(Exception):
             response.close()

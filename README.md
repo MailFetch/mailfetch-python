@@ -104,7 +104,14 @@ with mf.stream(tag="digest") as events:
 ```
 
 Messages from a stream or from `mf.messages.list()` have no `text` and `html`; `mf.messages.get(msg.id)` returns the
-full message. Leaving the `with` block closes the connection.
+full message.
+
+`tag=` matches the exact tag: `tag="digest"` gets the emails to `digest.kd34@pluh.app`. An address from
+`new_address("digest")` has a random part in its tag (`digest-x7k2m9qa`), so its emails do not match: follow such an
+address with `to=`.
+
+Leave the `with` block to free the connection: the number of open streams is limited. A `break` or a `WaitTimeout`
+inside the block does not close the stream, and you can go on reading from it.
 
 ## Async, with Playwright
 
@@ -144,6 +151,9 @@ created = mf.webhooks.create("https://example.com/mailfetch-webhook", filter_to=
 secret = created.secret  # whsec_...: store it in your settings now; repr(created) does not show it
 ```
 
+`filter_to` is an exact tag or an exact address. `"signup"` matches `signup.kd34@pluh.app`, but not an address from
+`new_address("signup")`, which has a random part: pass that full address instead.
+
 Check every request before you trust it. `parse_webhook` verifies the `MailFetch-Signature` header against the raw
 body and returns the event; a wrong or old signature raises `WebhookSignatureError`.
 
@@ -178,7 +188,7 @@ Every error is a `mailfetch.MailFetchError`; no exception of `requests` or `aioh
 
 | Error | When |
 |---|---|
-| `AuthenticationError` | 401: the API key is missing, wrong or revoked |
+| `AuthenticationError` | 401: the API key is wrong or revoked |
 | `LimitReachedError` | 402: no more claimed addresses or webhooks on your plan |
 | `PermissionDeniedError` | 403: the account is suspended |
 | `NotFoundError` | 404: no such message, address, attachment or webhook |
@@ -188,6 +198,8 @@ Every error is a `mailfetch.MailFetchError`; no exception of `requests` or `aioh
 | `APIError` | any other answer of the API; the base class of the ones above |
 | `MailFetchConnectionError` | the API could not be reached, or the connection was cut |
 | `WaitTimeout` | no email before the timeout of `wait()` or of the stream |
+
+Without a key `MailFetch()` raises `MailFetchError` before any request.
 
 The SDK retries a 429 after `retry_after`. After a cut connection or a server error it sends a request again only when
 that is safe: reading, deleting, claiming an address, enabling a webhook and sending a test event; at most three

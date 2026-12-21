@@ -35,7 +35,7 @@ class APIError(MailFetchError):
 
 
 class AuthenticationError(APIError):
-    """401: the API key is missing, malformed, unknown or revoked."""
+    """401: the API key is wrong or revoked. (Without a key the client raises MailFetchError before any request.)"""
 
 
 class LimitReachedError(APIError):

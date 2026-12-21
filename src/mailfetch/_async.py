@@ -25,7 +25,7 @@ except ImportError:  # the sync client works without the extra
     aiohttp = None  # type: ignore[assignment]
 
 from . import _core
-from .errors import APIError, MailFetchConnectionError, MailFetchError
+from .errors import APIError, MailFetchConnectionError, MailFetchError, WaitTimeout
 from .models import Address, Delivery, Me, Message, Webhook, WebhookCreated
 
 T = TypeVar("T")
@@ -256,6 +256,9 @@ class AsyncMailFetch:
         ``timeout``: the longest wait for the next message, counted from each ``anext()`` (None: no limit);
         then WaitTimeout, and the stream can still be used. While reconnecting it can be exceeded by the time of
         one connection attempt. Messages have no text, html or headers.
+
+        A message that cannot be read raises MailFetchError once, after the messages that came with it (of several, only
+        the first is reported); the stream can still be used.
         """
         self._check_open()
         return AsyncStream(self, to, tag, timeout)
@@ -484,14 +487,25 @@ class AsyncStream:
     async def __anext__(self) -> Message:
         self._check_usable()
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        self._state.tried = False
         # Messages wait while a gap fill is due: they are returned in order once the list was read.
-        while not self._pending or self._state.needs_gap_fill():
-            if self._response is None:
-                await self._reconnect(deadline)
-            elif self._state.needs_gap_fill():
-                await self._fill_gap_or_cut()
-            else:
-                await self._read(deadline)
+        while not self._pending or self._state.holds_messages():
+            if (error := self._state.take_error()) is not None:
+                raise error  # an unreadable message, reported once; the stream goes on
+            try:
+                if self._response is None:
+                    await self._reconnect(deadline)
+                elif self._state.needs_gap_fill():
+                    await self._fill_gap_or_cut(deadline)
+                else:
+                    await self._read(deadline)
+            except WaitTimeout:
+                self._state.out_of_time()
+                if self._state.needs_gap_fill() and not self._state.holds_messages():
+                    await self._read_arrived()  # nothing was read from the stream while the list was due
+                    if self._pending:
+                        break
+                raise
         return self._pending.popleft()
 
     # ------------------------------------------------------------ inside
@@ -511,12 +525,15 @@ class AsyncStream:
         self._request = self._state.request()
         self._response, self._secrets = await self._client._open_stream(self._request)
         self._parser = _core.SSEParser()
-        end = time.monotonic() + _core.STREAM_OPEN_TIMEOUT
-        while not self._parser.has_line:
-            left = end - time.monotonic()
-            if left <= 0 or not await self._take(left):
-                self._disconnect()
-                raise MailFetchConnectionError(_core.STREAM_NO_FIRST_FRAME)
+        try:
+            end = time.monotonic() + _core.STREAM_OPEN_TIMEOUT
+            while not self._parser.has_line:
+                left = end - time.monotonic()
+                if left <= 0 or not await self._take(left):
+                    raise MailFetchConnectionError(_core.STREAM_NO_FIRST_FRAME)
+        except BaseException:  # also a cancelled task or Ctrl-C: never go on with a connection that is half open
+            self._disconnect()
+            raise
         self._state.on_open(self._response.headers.get("Date"))
 
     async def _take(self, timeout: float | None) -> bool:
@@ -534,8 +551,8 @@ class AsyncStream:
             failure = exc
         if failure is None and chunk:
             for event in self._parser.feed(chunk):
-                message = _core.stream_message(event)
-                if message is not None and self._state.accept(message, event.id):
+                message = self._state.handle(event)
+                if message is not None:
                     self._pending.append(message)
             if self._parser.retry is not None:
                 self._state.retry = self._parser.retry
@@ -552,6 +569,14 @@ class AsyncStream:
                 raise self._state.timeout_error(self._timeout or 0, None)
         except MailFetchConnectionError as exc:
             self._cut = exc  # reconnect at the next turn of the loop
+
+    async def _read_arrived(self) -> None:
+        """Take in what the open connection has already received, without waiting."""
+        try:
+            while self._response is not None and await self._take(0):
+                pass
+        except MailFetchConnectionError as exc:
+            self._cut = exc  # reconnect with the next call
 
     async def _reconnect(self, deadline: float | None) -> None:
         assert self._cut is not None
@@ -571,29 +596,56 @@ class AsyncStream:
         except (APIError, MailFetchConnectionError) as exc:
             self._disconnect()
             self._cut = exc
-            return
-        if self._state.needs_gap_fill():
-            await self._fill_gap_or_cut()
 
-    async def _fill_gap_or_cut(self) -> None:
+    async def _fill_gap_or_cut(self, deadline: float | None) -> None:
         try:
-            await self._fill_gap()
+            await self._fill_gap(deadline)
         except (APIError, MailFetchConnectionError) as exc:  # read the list again after the next reconnect
+            await self._read_arrived()  # or live messages that are already here would be lost with the connection
             self._disconnect()
             self._cut = exc
 
-    async def _fill_gap(self) -> None:
-        """Connected again before any event: the messages since the first connection, oldest first."""
-        first = self._state.gap_request(None)
-        pages = self._client._paginate(
-            first, lambda _, cursor: self._state.gap_request(cursor), None, _core.message_page_from_json
-        )
-        found = [message async for message in pages]
-        for message in found:
-            if self._state.accept(message):
-                self._pending.append(message)
-        self._pending = deque(_core.in_received_order(list(self._pending)))
-        self._state.gap_filled()
+    async def _fill_gap(self, deadline: float | None) -> None:
+        """Connected again before any event: the messages since the first connection, page by page.
+
+        Every attempt and every pause ends with the deadline. Then WaitTimeout: the connection, the waiting messages
+        and the pages read so far stay, and the next call goes on.
+        """
+        attempt = 0
+        error: MailFetchError | None = None
+        while True:
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                raise self._state.timeout_error(self._timeout or 0, error) from error
+            request = self._state.gap_request(self._state.gap_cursor)
+            attempt += 1
+            try:
+                response = await self._send_before(request, left)
+                error = _core.error_from_response(response)
+            except MailFetchConnectionError as exc:
+                error = exc
+            if error is None:
+                if self._state.gap_page(response.body):
+                    break
+                attempt = 0
+                continue
+            left = None if deadline is None else deadline - time.monotonic()
+            delay = self._state.gap_delay(request, attempt, error, left)
+            if delay is None:
+                raise error
+            await self._client._sleep(delay)
+            if left is not None and delay >= left:
+                raise self._state.timeout_error(self._timeout or 0, error) from error
+        self._pending = deque(self._state.gap_messages(self._pending))
+
+    async def _send_before(self, request: _core.Request, limit: float | None) -> _core.Response:
+        """One HTTP attempt that ends after ``limit`` seconds."""
+        try:
+            async with asyncio.timeout(limit):
+                return await self._client._send(request, _core.READ_TIMEOUT)
+        except TimeoutError:  # only ours: _send converts the ones of aiohttp
+            pass
+        raise MailFetchConnectionError(_core.no_answer_in_time(request))
 
     def _disconnect(self) -> None:
         """Close the connection for real, so the server sees it at once (also when the task was cancelled)."""
