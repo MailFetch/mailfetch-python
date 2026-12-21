@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import contextlib
 import json
+import threading
 import time
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from conftest import FakeClock, error_json, item_json, message_json
+from clients import make_client
+from conftest import TEST_KEY, FakeClock, error_json, item_json, message_json
 from fake_api import Answer, FakeAPI, Recorded
 
 from mailfetch import (
@@ -21,6 +23,7 @@ from mailfetch import (
     RateLimitError,
     WaitTimeout,
     _core,
+    _sync,
 )
 
 TO = "signup-x7k2m9qa.kd34@pluh.app"
@@ -428,6 +431,32 @@ def test_a_list_that_always_fails_does_not_lose_live_messages(mf: Any, server: F
         with pytest.raises(WaitTimeout):
             next(events)
         assert next(events).id == "m_live"
+
+
+def test_the_old_reader_thread_has_ended_before_a_reconnect(monkeypatch: pytest.MonkeyPatch, server: FakeAPI) -> None:
+    """Sync only. When its read fails, urllib3 closes the connection object in the reader thread. That object may
+    already be in the pool again: a thread that ends late would close the connection of the next request."""
+    pump = _sync._pump
+
+    def slow_to_end(*args: Any) -> None:
+        pump(*args)
+        time.sleep(0.05)
+
+    monkeypatch.setattr(_sync, "_pump", slow_to_end)
+    readers: list[int] = []
+
+    def count_readers(_request: Recorded) -> None:
+        readers.append(sum(thread.name == "mailfetch-stream" for thread in threading.enumerate()))
+
+    stream(server, ("send", RETRY), ("cut",))
+    stream(server, ("send", RETRY), ("hold", 2))
+    server.answer(status=400, json=error_json("x", True))  # not sent again: the open stream is closed
+    stream(server, ("send", RETRY), ("hold", 2), before=count_readers)
+    server.answer(json=page(item_json(id="m_gap")))
+    mf = make_client("sync", None, TEST_KEY, server.url, FakeClock())
+    with mf, mf.stream(to=TO) as events:
+        assert next(events).id == "m_gap"
+    assert readers == [0]
 
 
 def test_the_gap_fill_keeps_to_the_timeout(mf: Any, server: FakeAPI) -> None:

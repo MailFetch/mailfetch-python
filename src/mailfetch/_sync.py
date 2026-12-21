@@ -400,6 +400,7 @@ class _Webhooks:
 
 
 _DATA, _END, _FAILED = "data", "end", "failed"
+_READER_END_TIMEOUT = 5.0  # seconds; after the shutdown the reading thread ends at once
 
 
 def _duplicate(response: requests.Response) -> socket.socket | None:
@@ -474,6 +475,7 @@ class Stream:
         self._request = self._state.request()
         self._secrets: tuple[str, ...] = ()
         self._chunks: queue.SimpleQueue[tuple[str, Any]] | None = None
+        self._reader: threading.Thread | None = None
         self._parser = _core.SSEParser()
         self._pending: deque[Message] = deque()
         self._cut: MailFetchError | None = None  # why the connection was lost; a reconnect is due
@@ -548,8 +550,10 @@ class Stream:
         self._request = self._state.request()
         response, self._secrets = self._client._open_stream(self._request)
         chunks: queue.SimpleQueue[tuple[str, Any]] = queue.SimpleQueue()
-        threading.Thread(target=_pump, args=(response, chunks), name="mailfetch-stream", daemon=True).start()
-        self._response, self._chunks, self._parser = response, chunks, _core.SSEParser()
+        reader = threading.Thread(target=_pump, args=(response, chunks), name="mailfetch-stream", daemon=True)
+        reader.start()
+        self._response, self._chunks, self._reader = response, chunks, reader
+        self._parser = _core.SSEParser()
         try:
             end = time.monotonic() + _core.STREAM_OPEN_TIMEOUT
             while not self._parser.has_line:
@@ -666,5 +670,10 @@ class Stream:
         _shutdown(duplicate)
         if duplicate is not None:
             duplicate.close()
+        # Wait for the reading thread before the connection goes back to the pool: when its read fails, urllib3
+        # closes the connection object in that thread, and by then it could already serve the next request.
+        if self._reader is not None:
+            self._reader.join(_READER_END_TIMEOUT)
+            self._reader = None
         with contextlib.suppress(Exception):
             response.close()

@@ -9,6 +9,7 @@ Fixes of `stream()`, in both clients:
 - `next()` keeps to its timeout also while it reads the messages missed during a lost connection.
 - After a pause between two `next()` calls, the stream tries to reconnect before it gives up.
 - A short timeout no longer uses up the reconnects allowed after a 429 without trying them.
+- `MailFetch`: closing a stream connection could, rarely, also cut the next request of the client.
 - `AsyncMailFetch`: after a cancelled `anext()` the stream no longer goes on with a connection that was not ready.
 
 README: `tag=` and `filter_to=` match the exact tag; a missing key raises `MailFetchError`, not
